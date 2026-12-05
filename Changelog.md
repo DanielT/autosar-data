@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Version 0.24.0
 
 ### API
 
