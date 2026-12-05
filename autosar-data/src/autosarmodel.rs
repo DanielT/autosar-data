@@ -1,4 +1,7 @@
-use std::{collections::HashMap, hash::Hash};
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 use crate::*;
 
@@ -36,6 +39,195 @@ enum MergeUndo {
         element: Element,
         file: WeakArxmlFile,
     },
+}
+
+// element name + item name or DEFINITION-REF -> all sub elements of parent_b with this key, in order
+type NameIndex = HashMap<(ElementName, Option<String>), VecDeque<Element>>;
+
+// Lookup of merge partners among the sub elements of the incoming element (parent_b)
+//
+// merge_element walks the sub elements of both sides in parallel, but the sub elements of the
+// incoming element are not necessarily in the same order. An element of parent_a that does not
+// match the current element of parent_b is looked up here instead. The indexes are built lazily,
+// once per parent, since a linear search for each element would make the merge quadratic.
+//
+// Every element of parent_b may be used only once - as the partner of one element of parent_a, or
+// as a new element - so all used elements are tracked in `consumed`. Lookups only return elements
+// which have not been consumed yet, and merge_element skips consumed elements when it advances
+// over parent_b.
+//
+// If a repeatable element of parent_a has no identical partner, it is paired by position or by
+// DEFINITION-REF, unless the current element of parent_b is identical to a later element of
+// parent_a; `a_by_content` answers that question.
+#[derive(Default)]
+struct MergeCandidates {
+    by_item_name: Option<NameIndex>,
+    by_defref: Option<NameIndex>,
+    by_content: Option<HashMap<u64, VecDeque<Element>>>,
+    consumed: HashSet<WeakElement>,
+    // the non-identifiable sub elements of parent_a with their positions, by content
+    a_by_content: Option<HashMap<u64, Vec<(usize, Element)>>>,
+}
+
+impl MergeCandidates {
+    fn consume(&mut self, element: &Element) {
+        self.consumed.insert(element.downgrade());
+    }
+
+    fn is_consumed(&self, element: &Element) -> bool {
+        self.consumed.contains(&element.downgrade())
+    }
+
+    // index the sub elements of parent_b by a key, keeping their order for each key
+    fn build_index<K: Hash + Eq>(
+        parent_b: &Element,
+        filter: impl Fn(&Element) -> bool,
+        key: impl Fn(&Element) -> K,
+    ) -> HashMap<K, VecDeque<Element>> {
+        let mut map: HashMap<K, VecDeque<Element>> = HashMap::new();
+        for element in parent_b.sub_elements().filter(|e| filter(e)) {
+            map.entry(key(&element)).or_default().push_back(element);
+        }
+        map
+    }
+
+    // return the first element in the list which has not been consumed and fulfills the predicate
+    fn first_unconsumed(
+        list: &mut VecDeque<Element>,
+        consumed: &HashSet<WeakElement>,
+        predicate: impl Fn(&Element) -> bool,
+    ) -> Option<Element> {
+        // drop consumed elements from the front, so that repeated lookups of the same key don't
+        // have to skip over them again
+        while list.front().is_some_and(|e| consumed.contains(&e.downgrade())) {
+            list.pop_front();
+        }
+        list.iter()
+            .find(|e| !consumed.contains(&e.downgrade()) && predicate(e))
+            .cloned()
+    }
+
+    // find an unconsumed identifiable sub element of parent_b with the same name as elem_a
+    fn find_by_item_name(&mut self, parent_b: &Element, elem_a: &Element) -> Option<Element> {
+        let map = self.by_item_name.get_or_insert_with(|| {
+            Self::build_index(parent_b, Element::is_identifiable, |e| {
+                (e.element_name(), e.item_name())
+            })
+        });
+        let list = map.get_mut(&(elem_a.element_name(), elem_a.item_name()))?;
+        Self::first_unconsumed(list, &self.consumed, |_| true)
+    }
+
+    // find an unconsumed non-identifiable sub element of parent_b with the same DEFINITION-REF as elem_a
+    fn find_by_defref(&mut self, parent_b: &Element, elem_a: &Element, defref: Option<String>) -> Option<Element> {
+        let map = self.by_defref.get_or_insert_with(|| {
+            Self::build_index(
+                parent_b,
+                |e| !e.is_identifiable(),
+                |e| (e.element_name(), definition_ref(e)),
+            )
+        });
+        let list = map.get_mut(&(elem_a.element_name(), defref))?;
+        Self::first_unconsumed(list, &self.consumed, |_| true)
+    }
+
+    // find an unconsumed non-identifiable sub element of parent_b whose content is identical to elem_a
+    fn find_by_content(&mut self, parent_b: &Element, elem_a: &Element) -> Option<Element> {
+        let map = self
+            .by_content
+            .get_or_insert_with(|| Self::build_index(parent_b, |e| !e.is_identifiable(), content_hash));
+        let list = map.get_mut(&content_hash(elem_a))?;
+        Self::first_unconsumed(list, &self.consumed, |e| elements_equal(elem_a, e))
+    }
+
+    // true if a sub element of parent_a after position pos_a has content identical to elem_b
+    fn identical_follows_in_a(&mut self, parent_a: &Element, pos_a: usize, elem_b: &Element) -> bool {
+        let map = self.a_by_content.get_or_insert_with(|| {
+            let mut map: HashMap<u64, Vec<(usize, Element)>> = HashMap::new();
+            for (pos, element) in parent_a.sub_elements().enumerate() {
+                if !element.is_identifiable() {
+                    map.entry(content_hash(&element)).or_default().push((pos, element));
+                }
+            }
+            map
+        });
+        map.get(&content_hash(elem_b)).is_some_and(|list| {
+            list.iter()
+                .any(|(pos, element)| *pos > pos_a && elements_equal(element, elem_b))
+        })
+    }
+
+    // find a merge partner for elem_a anywhere among the sub elements of parent_b
+    fn find_partner(&mut self, parent_b: &Element, elem_a: &Element) -> Option<Element> {
+        if elem_a.is_identifiable() {
+            self.find_by_item_name(parent_b, elem_a)
+        } else if let Some(partner) = self.find_by_content(parent_b, elem_a) {
+            Some(partner)
+        } else {
+            // elements with a DEFINITION-REF are paired by it, even if their content differs
+            definition_ref(elem_a).and_then(|defref| self.find_by_defref(parent_b, elem_a, Some(defref)))
+        }
+    }
+}
+
+// the value of the DEFINITION-REF sub element, which BSW configuration values use instead of a SHORT-NAME
+fn definition_ref(element: &Element) -> Option<String> {
+    element
+        .get_sub_element(ElementName::DefinitionRef)
+        .and_then(|dr| dr.character_data())
+        .and_then(|cdata| cdata.string_value())
+}
+
+// true if the two elements have identical content: the same name, the same attributes in any
+// order, and recursively identical content
+fn elements_equal(elem_a: &Element, elem_b: &Element) -> bool {
+    if elem_a == elem_b {
+        return true;
+    }
+    let a_locked = elem_a.0.read();
+    let b_locked = elem_b.0.read();
+    a_locked.elemname == b_locked.elemname
+        && a_locked.attributes.len() == b_locked.attributes.len()
+        && a_locked
+            .attributes
+            .iter()
+            .all(|attr| b_locked.attributes.contains(attr))
+        && a_locked.content.len() == b_locked.content.len()
+        && a_locked
+            .content
+            .iter()
+            .zip(b_locked.content.iter())
+            .all(|pair| match pair {
+                (ElementContent::Element(sub_a), ElementContent::Element(sub_b)) => elements_equal(sub_a, sub_b),
+                (ElementContent::CharacterData(cdata_a), ElementContent::CharacterData(cdata_b)) => cdata_a == cdata_b,
+                _ => false,
+            })
+}
+
+// a hash of the content of an element, which is equal for elements that are equal according to elements_equal
+fn content_hash(element: &Element) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hash_element_content(element, &mut hasher);
+    hasher.finish()
+}
+
+fn hash_element_content(element: &Element, hasher: &mut DefaultHasher) {
+    let locked = element.0.read();
+    locked.elemname.hash(hasher);
+    // the attributes are not hashed: elements_equal ignores their order, and they are compared there anyway
+    locked.content.len().hash(hasher);
+    for item in &locked.content {
+        match item {
+            ElementContent::Element(sub_element) => hash_element_content(sub_element, hasher),
+            ElementContent::CharacterData(cdata) => match cdata {
+                CharacterData::Enum(item) => (0u8, item.to_str()).hash(hasher),
+                CharacterData::String(text) => (1u8, text).hash(hasher),
+                CharacterData::UnsignedInteger(value) => (2u8, value).hash(hasher),
+                // floats are compared with total_cmp, which is equal exactly if the bits are equal
+                CharacterData::Float(value) => (3u8, value.to_bits()).hash(hasher),
+            },
+        }
+    }
 }
 
 /// Replace `old_prefix` with `new_prefix` in `path`.
@@ -294,11 +486,8 @@ impl AutosarModel {
             root_element.0.write().insert_file_membership(arxml_file.downgrade());
             self.0.write().root_element = root_element;
         } else {
-            let result = self.merge_file_data(&root_element, arxml_file.downgrade(), &locked_file_list);
-            if let Err(error) = result {
-                let _ = self.root_element().remove_from_file(&arxml_file);
-                return Err(error);
-            }
+            // a failed merge rolls itself back, so there is nothing to clean up here
+            self.merge_file_data(&root_element, arxml_file.downgrade(), &locked_file_list)?;
         }
 
         let mut data = self.0.write();
@@ -387,10 +576,15 @@ impl AutosarModel {
         let files: HashSet<WeakArxmlFile> = file_list.iter().map(ArxmlFile::downgrade).collect();
 
         // log of all mutations performed by the merge, so that merge_sub_elements can undo the
-        // partial merge of a pair of elements which turns out to be unmergeable
+        // partial merge of a pair of elements which turns out to be unmergeable, and so that a
+        // failed merge can be undone completely
         let mut undo = Vec::new();
 
         Self::merge_element(&root, &files, new_root, &new_file, &mut undo).map_err(|e| {
+            // the merge failed, but it works in-place and may already have imported elements of
+            // the new file into the model. These must be removed again: the new file will not be
+            // part of the model, so they would remain as invisible elements that belong to no file
+            Self::rollback_merge(&mut undo, 0);
             // transform ElementInsertionConflict into InvalidFileMerge
             if let AutosarDataError::ElementInsertionConflict { parent_path, .. } = &e {
                 AutosarDataError::InvalidFileMerge {
@@ -420,12 +614,7 @@ impl AutosarModel {
         let mut elements_a_only = Vec::<Element>::new();
         let mut elements_b_only = Vec::<(Element, usize)>::new();
         let mut elements_merge = Vec::<(Element, Element)>::new();
-        // lazily built lookup maps over the children of parent_b, and the set of b-elements
-        // already consumed by a MergeUnequal match. Linear searches for each element would
-        // make the merge quadratic in the number of sub elements
-        let mut b_item_name_map: Option<HashMap<(ElementName, Option<String>), Element>> = None;
-        let mut b_defref_map: Option<HashMap<(ElementName, Option<String>), Element>> = None;
-        let mut merged_b_elements: HashSet<WeakElement> = HashSet::new();
+        let mut candidates = MergeCandidates::default();
         let min_ver_a = files
             .iter()
             .filter_map(|weak| weak.upgrade().map(|f| f.version()))
@@ -435,15 +624,25 @@ impl AutosarModel {
         let version = std::cmp::min(min_ver_a, min_ver_b);
         let splitable = parent_a.element_type().splittable_in(version);
 
-        while let (Some((pos_a, elem_a)), Some(elem_b)) = (&item_a, &item_b) {
+        loop {
+            // skip elements of b which were already paired with an earlier element of a
+            while let Some(elem_b) = &item_b
+                && candidates.is_consumed(elem_b)
+            {
+                item_b = iter_b.next();
+            }
+            let (Some((pos_a, elem_a)), Some(elem_b)) = (&item_a, &item_b) else {
+                break;
+            };
+
             let merge_action = if elem_a.element_name() == elem_b.element_name() {
                 if elem_a.is_identifiable() {
-                    Self::calc_identifiables_merge(parent_a, parent_b, elem_a, elem_b, splitable, &mut b_item_name_map)?
+                    Self::calc_identifiables_merge(parent_a, parent_b, elem_a, elem_b, splitable, &mut candidates)?
                 } else {
-                    Self::calc_element_merge(parent_b, elem_a, elem_b, &mut b_defref_map)
+                    Self::calc_element_merge(parent_a, parent_b, *pos_a, elem_a, elem_b, &mut candidates)
                 }
             } else {
-                // a and b are different kinds of elements. This is only allowed if parent is splittable
+                // a and b are different kinds of elements
                 let parent_type = parent_a.element_type();
                 // The following check does not work, real examples still fail:
                 // if !parent_type.splittable_in(self.version()) && parent_a.element_name() != ElementName::ArPackage {
@@ -452,8 +651,22 @@ impl AutosarModel {
 
                 let (_, indices_a) = parent_type.find_sub_element(elem_a.element_name(), u32::MAX).unwrap();
                 let (_, indices_b) = parent_type.find_sub_element(elem_b.element_name(), u32::MAX).unwrap();
-                if indices_a < indices_b {
-                    // elem_a comes before elem_b, advance only a
+                let ordered = parent_type
+                    .find_common_group(&indices_a, &indices_b)
+                    .is_some_and(|group| group.content_mode() == ContentMode::Sequence);
+                if !ordered {
+                    // The relative order of the two elements is not fixed, e.g. inside of ELEMENTS,
+                    // so a partner of elem_a may still appear anywhere in b
+                    if let Some(other_b) = candidates.find_partner(parent_b, elem_a) {
+                        MergeAction::MergeUnequal(other_b)
+                    } else {
+                        // elem_a has no partner in b. Elements of b are only imported once all elements
+                        // of a have been seen, since any of them might still be the partner of elem_b.
+                        MergeAction::AOnly
+                    }
+                } else if indices_a < indices_b {
+                    // the order is fixed, and the remaining elements of b all come after elem_a, so
+                    // none of them can be its partner. Elem_a comes before elem_b, advance only a
                     // a: <parent> | <a = child 1> <child 2>
                     // b: <parent> |               <b = child 2>
                     MergeAction::AOnly
@@ -467,12 +680,13 @@ impl AutosarModel {
 
             match merge_action {
                 MergeAction::MergeEqual => {
+                    candidates.consume(elem_b);
                     elements_merge.push((elem_a.clone(), elem_b.clone()));
                     item_a = iter_a.next();
                     item_b = iter_b.next();
                 }
                 MergeAction::MergeUnequal(other_b) => {
-                    merged_b_elements.insert(other_b.downgrade());
+                    candidates.consume(&other_b);
                     elements_merge.push((elem_a.clone(), other_b));
                     item_a = iter_a.next();
                 }
@@ -481,9 +695,8 @@ impl AutosarModel {
                     item_a = iter_a.next();
                 }
                 MergeAction::BOnly(position) => {
-                    if !merged_b_elements.contains(&elem_b.downgrade()) {
-                        elements_b_only.push((elem_b.clone(), position));
-                    }
+                    candidates.consume(elem_b);
+                    elements_b_only.push((elem_b.clone(), position));
                     item_b = iter_b.next();
                 }
             }
@@ -498,11 +711,8 @@ impl AutosarModel {
         }
         if let Some(elem_b) = item_b {
             let elem_count = parent_a.0.read().content.len();
-            if !merged_b_elements.contains(&elem_b.downgrade()) {
-                elements_b_only.push((elem_b, elem_count));
-            }
-            for elem_b in iter_b {
-                if !merged_b_elements.contains(&elem_b.downgrade()) {
+            for elem_b in std::iter::once(elem_b).chain(iter_b) {
+                if !candidates.is_consumed(&elem_b) {
                     elements_b_only.push((elem_b, elem_count));
                 }
             }
@@ -545,7 +755,7 @@ impl AutosarModel {
         elem_a: &Element,
         elem_b: &Element,
         splitable: bool,
-        b_item_name_map: &mut Option<HashMap<(ElementName, Option<String>), Element>>,
+        candidates: &mut MergeCandidates,
     ) -> Result<MergeAction, AutosarDataError> {
         Ok(if elem_a.item_name() == elem_b.item_name() {
             // equal
@@ -553,19 +763,10 @@ impl AutosarModel {
             MergeAction::MergeEqual
         } else {
             // assume that the ordering on both sides is different
-            // find a match for a among the siblings of b, using a lookup map that is built once
-            // per parent; a linear search for each element would make the merge quadratic
-            let map = b_item_name_map.get_or_insert_with(|| {
-                let mut map = HashMap::new();
-                for e in parent_b.sub_elements() {
-                    // or_insert: keep the first element for each key, like the linear search did
-                    map.entry((e.element_name(), e.item_name())).or_insert(e);
-                }
-                map
-            });
-            if let Some(sibling) = map.get(&(elem_a.element_name(), elem_a.item_name())) {
+            // find a match for a among the siblings of b
+            if let Some(sibling) = candidates.find_by_item_name(parent_b, elem_a) {
                 // matching item found
-                MergeAction::MergeUnequal(sibling.clone())
+                MergeAction::MergeUnequal(sibling)
             } else {
                 // element is unique in a
                 if splitable {
@@ -582,20 +783,48 @@ impl AutosarModel {
     // calculate how to merge two elements which are not identifiable
     // precondition: both elements have the same element_name
     fn calc_element_merge(
+        parent_a: &Element,
         parent_b: &Element,
+        pos_a: usize,
         elem_a: &Element,
         elem_b: &Element,
-        b_defref_map: &mut Option<HashMap<(ElementName, Option<String>), Element>>,
+        candidates: &mut MergeCandidates,
     ) -> MergeAction {
+        // If the element may occur repeatedly, then pairing it by position or by DEFINITION-REF is
+        // ambiguous: e.g. multi-valued BSW parameters share a DEFINITION-REF, and the two files may
+        // list the values in different orders. An identical element of b is the best partner, so
+        // look for one first.
+        // Comparing the content is only done for repeatable elements, because these are the only
+        // ones where it can change the result; a single element like ELEMENTS can contain a large
+        // part of the model.
+        // An element can repeat if its own multiplicity allows it, or if it is part of a group in
+        // which all elements may occur any number of times. The elements of a Bag group, e.g. the
+        // values in PARAMETER-VALUES, have the multiplicity One.
+        let parent_type = parent_a.element_type();
+        let repeatable = parent_type
+            .find_sub_element(elem_a.element_name(), u32::MAX)
+            .is_some_and(|(_, indices)| {
+                parent_type.get_sub_element_multiplicity(&indices)
+                    == Some(autosar_data_specification::ElementMultiplicity::Any)
+                    || parent_type
+                        .find_common_group(&indices, &indices)
+                        .is_some_and(|group| matches!(group.content_mode(), ContentMode::Bag | ContentMode::Mixed))
+            });
+        if repeatable && !elements_equal(elem_a, elem_b) {
+            if let Some(sibling) = candidates.find_by_content(parent_b, elem_a) {
+                return MergeAction::MergeUnequal(sibling);
+            }
+            // elem_a has no identical partner in b. If elem_b has an identical partner later in a,
+            // then elem_b belongs to that element and must not be paired with elem_a by position or
+            // by DEFINITION-REF below
+            if candidates.identical_follows_in_a(parent_a, pos_a, elem_b) {
+                return MergeAction::AOnly;
+            }
+        }
+
         // special case for BSW parameters - many elements used here don't have a SHORT-NAME, but they do have a DEFINITION-REF
-        let defref_a = elem_a
-            .get_sub_element(ElementName::DefinitionRef)
-            .and_then(|dr| dr.character_data())
-            .and_then(|cdata| cdata.string_value());
-        let defref_b = elem_b
-            .get_sub_element(ElementName::DefinitionRef)
-            .and_then(|dr| dr.character_data())
-            .and_then(|cdata| cdata.string_value());
+        let defref_a = definition_ref(elem_a);
+        let defref_b = definition_ref(elem_b);
         // defref_a and _b are simply None for all other elements which don't have a definition-ref
 
         if defref_a == defref_b {
@@ -612,23 +841,9 @@ impl AutosarModel {
         } else {
             // check if a sibling of elem_b has the same definiton-ref as elem_a
             // this handles the case where the elements on both sides are ordered differently.
-            // The lookup map is built once per parent; a linear search for each element would
-            // make the merge quadratic
-            let map = b_defref_map.get_or_insert_with(|| {
-                let mut map = HashMap::new();
-                for e in parent_b.sub_elements() {
-                    let defref = e
-                        .get_sub_element(ElementName::DefinitionRef)
-                        .and_then(|dr| dr.character_data())
-                        .and_then(|cdata| cdata.string_value());
-                    // or_insert: keep the first element for each key, like the linear search did
-                    map.entry((e.element_name(), defref)).or_insert(e);
-                }
-                map
-            });
-            if let Some(sibling) = map.get(&(elem_a.element_name(), defref_a)) {
+            if let Some(sibling) = candidates.find_by_defref(parent_b, elem_a, defref_a) {
                 // a match for item_a exists
-                MergeAction::MergeUnequal(sibling.clone())
+                MergeAction::MergeUnequal(sibling)
             } else {
                 // element is unique in A
                 // This case only happens for BSW definition elements, and it appears that these always have a splittable parent
@@ -3360,6 +3575,211 @@ mod test {
         let (file1, _) = model.load_buffer(FILEBUF1, "file1.arxml", true).unwrap();
         assert_eq!(file1.serialize().unwrap(), file1_txt);
         assert_eq!(file2.serialize().unwrap(), file2_txt);
+    }
+
+    // a complete arxml file of the given version, containing the given AR-PACKAGE elements
+    fn merge_test_file(version: &str, packages: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <AUTOSAR xsi:schemaLocation="http://autosar.org/schema/r4.0 AUTOSAR_{version}.xsd" xmlns="http://autosar.org/schema/r4.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <AR-PACKAGES>{packages}</AR-PACKAGES></AUTOSAR>"#
+        )
+        .into_bytes()
+    }
+
+    // the lines of a serialized file, sorted. A merge may change the order of the elements of the
+    // second file, but it must neither lose nor duplicate any of them
+    fn sorted_lines(text: &str) -> Vec<&str> {
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    // load two files into one model, and check that each of them still has the same content
+    fn merge_and_check(buf1: &[u8], buf2: &[u8]) -> AutosarModel {
+        let standalone = |buf: &[u8]| {
+            let model = AutosarModel::new();
+            let (file, _) = model.load_buffer(buf, "file.arxml", true).unwrap();
+            file.serialize().unwrap()
+        };
+        let file1_txt = standalone(buf1);
+        let file2_txt = standalone(buf2);
+
+        let model = AutosarModel::new();
+        let (file1, _) = model.load_buffer(buf1, "file1.arxml", true).unwrap();
+        let (file2, _) = model.load_buffer(buf2, "file2.arxml", true).unwrap();
+        assert_eq!(sorted_lines(&file1.serialize().unwrap()), sorted_lines(&file1_txt));
+        assert_eq!(sorted_lines(&file2.serialize().unwrap()), sorted_lines(&file2_txt));
+        model.verify_reference_caches().unwrap();
+        model
+    }
+
+    fn count_elements(model: &AutosarModel, element_name: ElementName) -> usize {
+        model
+            .elements_dfs()
+            .filter(|(_, elem)| elem.element_name() == element_name)
+            .count()
+    }
+
+    #[test]
+    fn failed_merge() {
+        // The second file adds a new package and a new signal, and it conflicts with the first file
+        // in the LENGTH of /Pkg/A. The conflict is only detected after the new elements have been
+        // imported into the model, so the merge must remove them again.
+        let buf1 = merge_test_file(
+            "00050",
+            r"<AR-PACKAGE><SHORT-NAME>Pkg</SHORT-NAME><ELEMENTS>
+                <I-SIGNAL><SHORT-NAME>A</SHORT-NAME><LENGTH>1</LENGTH></I-SIGNAL>
+            </ELEMENTS></AR-PACKAGE>",
+        );
+        let buf2 = merge_test_file(
+            "00050",
+            r"<AR-PACKAGE><SHORT-NAME>New</SHORT-NAME></AR-PACKAGE>
+            <AR-PACKAGE><SHORT-NAME>Pkg</SHORT-NAME><ELEMENTS>
+                <I-SIGNAL><SHORT-NAME>A</SHORT-NAME><LENGTH>2</LENGTH></I-SIGNAL>
+                <I-SIGNAL><SHORT-NAME>B</SHORT-NAME></I-SIGNAL>
+            </ELEMENTS></AR-PACKAGE>",
+        );
+        let model = AutosarModel::new();
+        let (file1, _) = model.load_buffer(&buf1, "file1.arxml", true).unwrap();
+        let file1_txt = file1.serialize().unwrap();
+        let element_count = model.elements_dfs().count();
+
+        let result = model.load_buffer(&buf2, "file2.arxml", true);
+        assert!(matches!(result, Err(AutosarDataError::InvalidFileMerge { .. })));
+
+        assert_eq!(model.files().count(), 1);
+        assert_eq!(model.elements_dfs().count(), element_count);
+        assert_eq!(file1.serialize().unwrap(), file1_txt);
+        // no element remains a member of the rejected file
+        for (_, elem) in model.elements_dfs() {
+            let (_, files) = elem.file_membership().unwrap();
+            assert!(files.iter().all(|file| file.upgrade().is_some()));
+        }
+        model.verify_reference_caches().unwrap();
+    }
+
+    #[test]
+    fn merge_unordered_identifiables() {
+        // The elements inside ELEMENTS may appear in any order. An element that is present in both
+        // files must be merged, even if a different kind of element comes before it in one file.
+        let signal = "<I-SIGNAL><SHORT-NAME>A</SHORT-NAME></I-SIGNAL>";
+        let system = "<SYSTEM><SHORT-NAME>S</SHORT-NAME></SYSTEM>";
+        for (elements1, elements2) in [
+            (vec![signal], vec![system, signal]),
+            (vec![system], vec![signal, system]),
+            (vec![signal, system], vec![system, signal]),
+        ] {
+            let package = |elements: &[&str]| {
+                format!(
+                    "<AR-PACKAGE><SHORT-NAME>Pkg</SHORT-NAME><ELEMENTS>{}</ELEMENTS></AR-PACKAGE>",
+                    elements.concat()
+                )
+            };
+            let buf1 = merge_test_file("00050", &package(&elements1));
+            let buf2 = merge_test_file("00050", &package(&elements2));
+            let model = merge_and_check(&buf1, &buf2);
+            assert_eq!(count_elements(&model, ElementName::ISignal), 1);
+            assert_eq!(count_elements(&model, ElementName::System), 1);
+        }
+    }
+
+    #[test]
+    fn merge_repeated_values_by_content() {
+        // Values of multi-valued BSW parameters share a DEFINITION-REF. The two files may list them in
+        // different orders, so they must be paired by their content rather than by their position.
+        let package = |values: &[(&str, &str)]| {
+            let values: String = values
+                .iter()
+                .map(|(defref, value)| {
+                    format!(
+                        r#"<ECUC-NUMERICAL-PARAM-VALUE>
+                            <DEFINITION-REF DEST="ECUC-INTEGER-PARAM-DEF">{defref}</DEFINITION-REF>
+                            <VALUE>{value}</VALUE>
+                        </ECUC-NUMERICAL-PARAM-VALUE>"#
+                    )
+                })
+                .collect();
+            format!(
+                r"<AR-PACKAGE><SHORT-NAME>Pkg</SHORT-NAME><ELEMENTS>
+                    <ECUC-MODULE-CONFIGURATION-VALUES><SHORT-NAME>Module</SHORT-NAME><CONTAINERS>
+                        <ECUC-CONTAINER-VALUE><SHORT-NAME>Container</SHORT-NAME>
+                            <PARAMETER-VALUES>{values}</PARAMETER-VALUES>
+                        </ECUC-CONTAINER-VALUE>
+                    </CONTAINERS></ECUC-MODULE-CONFIGURATION-VALUES>
+                </ELEMENTS></AR-PACKAGE>"
+            )
+        };
+        for (values1, values2, expected) in [
+            (vec![("/D1", "1"), ("/D1", "2")], vec![("/D1", "1"), ("/D1", "2")], 2),
+            (vec![("/D1", "1"), ("/D1", "2")], vec![("/D1", "2"), ("/D1", "1")], 2),
+            (
+                vec![("/D1", "1"), ("/D1", "2")],
+                vec![("/D2", "5"), ("/D1", "1"), ("/D1", "2")],
+                3,
+            ),
+            (
+                vec![("/D1", "1"), ("/D2", "5"), ("/D1", "2")],
+                vec![("/D2", "5"), ("/D1", "1"), ("/D1", "2")],
+                3,
+            ),
+        ] {
+            let buf1 = merge_test_file("00050", &package(&values1));
+            let buf2 = merge_test_file("00050", &package(&values2));
+            let model = merge_and_check(&buf1, &buf2);
+            assert_eq!(count_elements(&model, ElementName::EcucNumericalParamValue), expected);
+        }
+    }
+
+    #[test]
+    fn merge_repeated_elements_without_identity() {
+        // FIBEX-ELEMENT-REF-CONDITIONAL has neither a SHORT-NAME nor a DEFINITION-REF. Elements that
+        // are identical in both files must be merged, regardless of their position.
+        // FIBEX-ELEMENTS is splittable in AUTOSAR_00054, so the files may also contain different refs.
+        let system = |refs: &[&str]| {
+            let refs: String = refs
+                .iter()
+                .map(|target| {
+                    format!(
+                        r#"<FIBEX-ELEMENT-REF-CONDITIONAL>
+                            <FIBEX-ELEMENT-REF DEST="I-SIGNAL">/Pkg/{target}</FIBEX-ELEMENT-REF>
+                        </FIBEX-ELEMENT-REF-CONDITIONAL>"#
+                    )
+                })
+                .collect();
+            format!(
+                "<AR-PACKAGE><SHORT-NAME>Pkg</SHORT-NAME><ELEMENTS><SYSTEM><SHORT-NAME>System</SHORT-NAME>
+                    <FIBEX-ELEMENTS>{refs}</FIBEX-ELEMENTS>
+                </SYSTEM></ELEMENTS></AR-PACKAGE>"
+            )
+        };
+        for (refs1, refs2, expected) in [
+            (vec!["r1", "r2"], vec!["r2", "r3"], 3),
+            (vec!["r1"], vec!["r2", "r1"], 2),
+            (vec!["r1", "r2"], vec!["r2", "r1"], 2),
+        ] {
+            let buf1 = merge_test_file("00054", &system(&refs1));
+            let buf2 = merge_test_file("00054", &system(&refs2));
+            let model = merge_and_check(&buf1, &buf2);
+            assert_eq!(
+                count_elements(&model, ElementName::FibexElementRefConditional),
+                expected
+            );
+        }
+
+        // SD elements inside an SDG are paired by their content in the same way
+        let package = |values: &[&str]| {
+            let values: String = values.iter().map(|value| format!("<SD>{value}</SD>")).collect();
+            format!(
+                r#"<AR-PACKAGE><SHORT-NAME>Pkg</SHORT-NAME>
+                    <ADMIN-DATA><SDGS><SDG GID="G">{values}</SDG></SDGS></ADMIN-DATA>
+                </AR-PACKAGE>"#
+            )
+        };
+        let buf1 = merge_test_file("00050", &package(&["x"]));
+        let buf2 = merge_test_file("00050", &package(&["y", "x"]));
+        let model = merge_and_check(&buf1, &buf2);
+        assert_eq!(count_elements(&model, ElementName::Sd), 2);
     }
 
     // a model with three reference bases: two in the outer package "/BasesPkg", and one in

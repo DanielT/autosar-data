@@ -22,6 +22,12 @@
 - The file iterator tests file membership under the element lock instead of cloning the membership set for every visited element, and `ElementRaw::content` uses a smaller inline capacity.
 - `Element::remove_from_file` returns early when the element is not in the requested file, instead of walking its whole subtree for nothing.
 
+### Fixes
+
+- Loading a file that cannot be merged into the model no longer leaves part of its content behind. The merge works in place, and elements of the rejected file that had already been imported stayed in the element tree as invisible members of no file; the failed merge is now rolled back completely.
+- Merging no longer duplicates identifiable elements in containers whose sub elements may appear in any order, such as ELEMENTS. An element that appeared after a different kind of element in one file was imported a second time instead of being merged.
+- Repeatable elements without a SHORT-NAME, such as multi-valued BSW parameters, FIBEX-ELEMENT-REF-CONDITIONAL or SD, are now paired by their content before falling back to their position or DEFINITION-REF. Previously two files that listed the same values in different orders failed to merge (InvalidFileMerge), or - in a splittable container - every value ended up in the model twice. Each element of the incoming file is now also used only once; previously one element could be merged into two different elements of the model.
+
 ## Version 0.23.1
 
 ### Fixes
