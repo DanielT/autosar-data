@@ -58,7 +58,7 @@ Two crates; `[patch.crates-io]` in the root `Cargo.toml` makes `autosar-data` bu
 
 ### autosar-data-specification
 
-A `no_std` crate containing the combined AUTOSAR metamodel of all 22 AUTOSAR 4 XSD revisions (4.0.1 through R25-11) as static Rust data tables.
+A `no_std` crate containing the combined AUTOSAR metamodel of all 23 AUTOSAR 4 XSD revisions (4.0.1 through R26-11) as static Rust data tables.
 
 - `specification.rs`, `elementname.rs`, `enumitem.rs`, `attributename.rs`, and `regex.rs` are **generated code** (from parsing the AUTOSAR .xsd files, by an external generator not in this repo). Do not hand-edit them except when regeneration is impossible; changes to the metamodel come from regeneration. Exception: every validator in `regex.rs` is hand-written (the generated DFA state tables were removed) and the generator is expected to emit these forms - preserve them across a regeneration, and check the result with the `regex` benchmark, which compares each validator against its pattern.
 - The central type is `ElementType`, an index into the static tables. `ElementType::ROOT` is the type of the `<AUTOSAR>` root element.

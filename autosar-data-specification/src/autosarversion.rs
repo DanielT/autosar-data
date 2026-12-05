@@ -54,6 +54,8 @@ pub enum AutosarVersion {
     Autosar_00053 = 0x100000,
     /// AUTOSAR R25-11 - xsd file name: `AUTOSAR_00054.xsd`
     Autosar_00054 = 0x200000,
+    /// AUTOSAR R26-11 - xsd file name: `AUTOSAR_00055.xsd`
+    Autosar_00055 = 0x400000,
 }
 
 impl AutosarVersion {
@@ -83,6 +85,7 @@ impl AutosarVersion {
             Self::Autosar_00052 => "AUTOSAR_00052.xsd",
             Self::Autosar_00053 => "AUTOSAR_00053.xsd",
             Self::Autosar_00054 => "AUTOSAR_00054.xsd",
+            Self::Autosar_00055 => "AUTOSAR_00055.xsd",
         }
     }
 
@@ -115,6 +118,7 @@ impl AutosarVersion {
             Self::Autosar_00052 => "AUTOSAR R23-11",
             Self::Autosar_00053 => "AUTOSAR R24-11",
             Self::Autosar_00054 => "AUTOSAR R25-11",
+            Self::Autosar_00055 => "AUTOSAR R26-11",
         }
     }
 
@@ -130,7 +134,7 @@ impl AutosarVersion {
     }
 
     /// `AutosarVersion::LATEST` is an alias of which ever is the latest version
-    pub const LATEST: AutosarVersion = AutosarVersion::Autosar_00054;
+    pub const LATEST: AutosarVersion = AutosarVersion::Autosar_00055;
 }
 
 impl core::str::FromStr for AutosarVersion {
@@ -159,6 +163,7 @@ impl core::str::FromStr for AutosarVersion {
             "AUTOSAR_00052.xsd" => Ok(Self::Autosar_00052),
             "AUTOSAR_00053.xsd" => Ok(Self::Autosar_00053),
             "AUTOSAR_00054.xsd" => Ok(Self::Autosar_00054),
+            "AUTOSAR_00055.xsd" => Ok(Self::Autosar_00055),
             _ => Err(ParseAutosarVersionError),
         }
     }
@@ -204,6 +209,7 @@ impl FromPrimitive for AutosarVersion {
             0x80000 => Some(Self::Autosar_00052),
             0x100000 => Some(Self::Autosar_00053),
             0x200000 => Some(Self::Autosar_00054),
+            0x400000 => Some(Self::Autosar_00055),
             _ => None,
         }
     }

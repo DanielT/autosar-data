@@ -12,6 +12,7 @@
 - Add `Element::content_at(index)`: positional access to one entry of the content list, i.e. a sub element or a character data item, which is what a caller holding a position (e.g. from `position()`) already has. Walking `sub_elements()` to the same index is linear in the container size.
 - Add `Element::inherited_file_count()` and `Element::is_member_of_file(file)`: answer the membership question that `file_membership()` answers by cloning the whole `HashSet<WeakArxmlFile>`, without materialising the set. `Ok(None)` means no enclosing element restricts the membership, i.e. the model contains no files; a lock timeout is an error, so the two cases cannot be confused.
 - Add `Element::remove_from_files(files)`: remove an element from several files in one subtree walk, equivalent to calling `Element::remove_from_file` for each file. Callers that strip a moved element's source membership looped over its whole file set, and each call walks the moved subtree — in a model merged from N inputs that is N walks per move.
+- Added support for R26-11
 
 ### Enhancements
 

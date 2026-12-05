@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use autosar_data::*;
 use autosar_data_specification::{CharacterDataSpec, ElementType};
 
-static VERSIONS: [AutosarVersion; 22] = [
+static VERSIONS: [AutosarVersion; 23] = [
     AutosarVersion::Autosar_4_0_1,
     AutosarVersion::Autosar_4_0_2,
     AutosarVersion::Autosar_4_0_3,
@@ -26,6 +26,7 @@ static VERSIONS: [AutosarVersion; 22] = [
     AutosarVersion::Autosar_00052,
     AutosarVersion::Autosar_00053,
     AutosarVersion::Autosar_00054,
+    AutosarVersion::Autosar_00055,
 ];
 
 fn main() {

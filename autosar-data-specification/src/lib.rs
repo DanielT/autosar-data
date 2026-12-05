@@ -4,7 +4,7 @@
 //!
 //! The Autosar data model is originally specified as .xsd files - one for each version of the standard.
 //! All these separate xsd files were parsed into data structures and combined; this crate contains the
-//! combined specification data of all 22 Autosar 4 standard revisions.
+//! combined specification data of all 23 Autosar 4 standard revisions.
 //!
 //! ## Supported standards:
 //!
@@ -32,6 +32,7 @@
 //! | `AUTOSAR_00052.xsd` | AUTOSAR R23-11            |
 //! | `AUTOSAR_00053.xsd` | AUTOSAR R24-11            |
 //! | `AUTOSAR_00054.xsd` | AUTOSAR R25-11            |
+//! | `AUTOSAR_00055.xsd` | AUTOSAR R26-11            |
 //!
 //! ## Using the crate
 //!
@@ -1149,7 +1150,7 @@ mod test {
             .unwrap();
 
         let se_iter = elements_type.sub_element_spec_iter();
-        assert_eq!(se_iter.count(), 692); // this test breaks when support for new versions is added
+        assert_eq!(se_iter.count(), 711); // this test breaks when support for new versions is added
 
         let prm_char_type = get_prm_char_element_type();
         let pc_iter = prm_char_type.sub_element_spec_iter();
@@ -1251,6 +1252,10 @@ mod test {
             AutosarVersion::from_str("AUTOSAR_00054.xsd").unwrap(),
             AutosarVersion::Autosar_00054
         );
+        assert_eq!(
+            AutosarVersion::from_str("AUTOSAR_00055.xsd").unwrap(),
+            AutosarVersion::Autosar_00055
+        );
 
         // do all the version descriptions exist & make sense?
         assert!(AutosarVersion::Autosar_4_0_1.describe().starts_with("AUTOSAR"));
@@ -1275,6 +1280,7 @@ mod test {
         assert!(AutosarVersion::Autosar_00052.describe().starts_with("AUTOSAR"));
         assert!(AutosarVersion::Autosar_00053.describe().starts_with("AUTOSAR"));
         assert!(AutosarVersion::Autosar_00054.describe().starts_with("AUTOSAR"));
+        assert!(AutosarVersion::Autosar_00055.describe().starts_with("AUTOSAR"));
 
         // do all the xsd file names exist?
         assert!(AutosarVersion::Autosar_4_0_1.filename().ends_with(".xsd"));
@@ -1299,6 +1305,7 @@ mod test {
         assert!(AutosarVersion::Autosar_00052.filename().ends_with(".xsd"));
         assert!(AutosarVersion::Autosar_00053.filename().ends_with(".xsd"));
         assert!(AutosarVersion::Autosar_00054.filename().ends_with(".xsd"));
+        assert!(AutosarVersion::Autosar_00055.filename().ends_with(".xsd"));
 
         // to_string() should give the same result as describe()
         assert_eq!(
@@ -1590,6 +1597,7 @@ mod test {
                 AutosarVersion::Autosar_00052,
                 AutosarVersion::Autosar_00053,
                 AutosarVersion::Autosar_00054,
+                AutosarVersion::Autosar_00055,
             ],
             &*expand_version_mask(version_mask)
         );
@@ -1619,6 +1627,7 @@ mod test {
         assert_eq!(AutosarVersion::from_u64(0x80000), Some(AutosarVersion::Autosar_00052));
         assert_eq!(AutosarVersion::from_u64(0x100000), Some(AutosarVersion::Autosar_00053));
         assert_eq!(AutosarVersion::from_u64(0x200000), Some(AutosarVersion::Autosar_00054));
+        assert_eq!(AutosarVersion::from_u64(0x400000), Some(AutosarVersion::Autosar_00055));
         // invalid version mask: more than one bit set
         assert_eq!(AutosarVersion::from_u64(0xF), None);
 
