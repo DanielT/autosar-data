@@ -1,5 +1,11 @@
 # Changelog
 
+## Version 0.24.1
+
+### Fixes
+
+Regenerate the specification after updating the generator to recognize the splitable attribute in the R26-11 XML schema definition.
+
 ## Version 0.24.0
 
 ### API
