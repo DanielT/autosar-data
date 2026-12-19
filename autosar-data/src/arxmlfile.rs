@@ -67,12 +67,59 @@ impl ArxmlFile {
     pub fn set_version(&self, new_ver: AutosarVersion) -> Result<(), AutosarDataError> {
         let (compat_errors, _) = self.check_version_compatibility(new_ver);
         if compat_errors.is_empty() {
-            let mut file = self.0.write();
-            file.version = new_ver;
+            self.set_version_unchecked(new_ver);
             Ok(())
         } else {
             Err(AutosarDataError::VersionIncompatibleData { version: new_ver })
         }
+    }
+
+    /// Set the [`AutosarVersion`] of the file **without** checking the data for compatibility
+    ///
+    /// [`set_version`](Self::set_version) validates every element and attribute of the file against
+    /// the target version, which is a full traversal of the file. When the check passes its only
+    /// effect is to store `new_ver`, so a caller that has already established compatibility pays
+    /// for a full file walk to be told what it knows - and the cost grows with the size of the
+    /// file rather than with the change.
+    ///
+    /// Prefer [`set_version`](Self::set_version). Reach for this one only when the same call site
+    /// cannot afford the walk, i.e. when it sets many files once each and cannot reuse a single
+    /// check, or when it deliberately wants the version stored even though the data would not pass
+    /// the check (see `# Preconditions` below).
+    ///
+    /// # Preconditions
+    ///
+    /// The caller must ensure that the data in this file is compatible with `new_ver`. This is a
+    /// pure contract: nothing verifies it, and if it does not hold, the file afterwards holds data
+    /// that is invalid for the version it claims.
+    ///
+    /// The version is not only an internal setting - [`serialize`](Self::serialize) writes it as
+    /// the document's `xsi:schemaLocation` - so an incompatible version reaches the output, and
+    /// tools consuming that file will see content that violates its declared schema.
+    ///
+    /// Ask [`check_version_compatibility`](Self::check_version_compatibility) when in doubt:
+    ///
+    /// ```
+    /// # use autosar_data::*;
+    /// # let model = AutosarModel::new();
+    /// # let file = model.create_file("test", AutosarVersion::Autosar_00050).unwrap();
+    /// // only lift the version once the data is known to be compatible with it
+    /// if file.check_version_compatibility(AutosarVersion::Autosar_00051).0.is_empty() {
+    ///     file.set_version_unchecked(AutosarVersion::Autosar_00051);
+    /// }
+    /// assert_eq!(file.version(), AutosarVersion::Autosar_00051);
+    /// ```
+    ///
+    /// # Why this is not `unsafe`
+    ///
+    /// Violating the precondition produces a semantically invalid document; it cannot cause
+    /// undefined behaviour. `AutosarVersion` is a fieldless enum that is only ever used as a bitmask
+    /// against the specification tables and as a filename lookup - never as an index, never
+    /// transmuted - so no value of this field can violate memory safety. `unsafe fn` is reserved
+    /// for functions whose callers must discharge a soundness obligation, and this one carries
+    /// none.
+    pub fn set_version_unchecked(&self, new_ver: AutosarVersion) {
+        self.0.write().version = new_ver;
     }
 
     /// Check if the elements and attributes in this file are compatible with some `target_version`
@@ -423,6 +470,40 @@ mod test {
 
         file.set_version(AutosarVersion::Autosar_4_0_1).unwrap();
         assert_eq!(file.version(), AutosarVersion::Autosar_4_0_1);
+    }
+
+    #[test]
+    fn set_version_unchecked() {
+        let model: AutosarModel = AutosarModel::new();
+        let file = model.create_file("test", AutosarVersion::Autosar_00051).unwrap();
+
+        let el_elements = model
+            .root_element()
+            .create_sub_element(ElementName::ArPackages)
+            .and_then(|arpkgs| arpkgs.create_named_sub_element(ElementName::ArPackage, "Pkg"))
+            .and_then(|arpkg| arpkg.create_sub_element(ElementName::Elements))
+            .unwrap();
+        el_elements
+            .create_named_sub_element(ElementName::AdaptiveApplicationSwComponentType, "incompatible")
+            .unwrap();
+
+        // the checked setter refuses the incompatible data ...
+        assert!(file.set_version(AutosarVersion::Autosar_4_0_1).is_err());
+        assert_eq!(file.version(), AutosarVersion::Autosar_00051);
+
+        // ... the unchecked one stores the version regardless, and that version is what the
+        // document declares in `xsi:schemaLocation`
+        file.set_version_unchecked(AutosarVersion::Autosar_4_0_1);
+        assert_eq!(file.version(), AutosarVersion::Autosar_4_0_1);
+        assert!(file.serialize().unwrap().contains("AUTOSAR_4-0-1.xsd"));
+
+        // the compatibility check still reports the incompatible data the file now holds
+        assert!(
+            !file
+                .check_version_compatibility(AutosarVersion::Autosar_4_0_1)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
