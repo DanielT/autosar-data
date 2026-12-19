@@ -2671,6 +2671,134 @@ mod test {
         assert_eq!(model_a_txt, model_b_txt);
     }
 
+    // The pruned walk in `remove_from_file` skips any subtree whose root carries an explicit
+    // membership without the removed file. This pins the two shapes that make that sound: a
+    // descendant restricted to the SURVIVING file must keep its element, and a descendant
+    // carrying only the REMOVED file must lose it (not be skipped as if it were absent).
+    #[test]
+    fn remove_file_prunes_only_subtrees_without_the_file() {
+        const FILEBUF_A: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<AUTOSAR xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://autosar.org/schema/r4.0" xsi:schemaLocation="http://autosar.org/schema/r4.0 AUTOSAR_00050.xsd">
+    <AR-PACKAGES>
+        <AR-PACKAGE>
+            <SHORT-NAME>Pkg</SHORT-NAME>
+            <ELEMENTS>
+                <DATA-CONSTR><SHORT-NAME>KeptInA</SHORT-NAME></DATA-CONSTR>
+                <DATA-CONSTR><SHORT-NAME>Shared</SHORT-NAME></DATA-CONSTR>
+            </ELEMENTS>
+        </AR-PACKAGE>
+    </AR-PACKAGES>
+</AUTOSAR>"#;
+        const FILEBUF_B: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<AUTOSAR xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://autosar.org/schema/r4.0" xsi:schemaLocation="http://autosar.org/schema/r4.0 AUTOSAR_00050.xsd">
+    <AR-PACKAGES>
+        <AR-PACKAGE>
+            <SHORT-NAME>Pkg</SHORT-NAME>
+            <ELEMENTS>
+                <DATA-CONSTR><SHORT-NAME>OnlyInB</SHORT-NAME></DATA-CONSTR>
+                <DATA-CONSTR><SHORT-NAME>Shared</SHORT-NAME></DATA-CONSTR>
+            </ELEMENTS>
+        </AR-PACKAGE>
+    </AR-PACKAGES>
+</AUTOSAR>"#;
+        let model = AutosarModel::new();
+        model.load_buffer(FILEBUF_A.as_bytes(), "a", true).unwrap();
+        let (file_b, _) = model.load_buffer(FILEBUF_B.as_bytes(), "b", true).unwrap();
+
+        // `OnlyInB` carries an explicit {b} membership nested under a package that carries
+        // {a, b}; pruning must not treat the package as skippable, and must still drop only
+        // the element that loses its last file.
+        model.remove_file(&file_b);
+        assert!(model.get_element_by_path("/Pkg/OnlyInB").is_none());
+        assert!(model.get_element_by_path("/Pkg/Shared").is_some());
+        assert!(model.get_element_by_path("/Pkg/KeptInA").is_some());
+
+        // `model.get_element_by_path` reads the path index, which `remove_from_file` maintains
+        // in the same walk; a stale entry here means the prune left membership behind.
+        let serialized = model.root_element().serialize();
+        assert!(
+            !serialized.contains("OnlyInB"),
+            "removed file's element survived the prune"
+        );
+    }
+
+    // A file's contribution is pruned as soon as a subtree cannot carry any of the removed files:
+    // the deep pruned subtree (explicitly in `a`) must survive untouched, and the doomed subtree
+    // (explicitly only in `b`) must take its identifiables and reference origins with it.
+    #[test]
+    fn remove_file_prunes_deep_and_doomed_subtrees() {
+        const FILEBUF_A: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<AUTOSAR xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://autosar.org/schema/r4.0" xsi:schemaLocation="http://autosar.org/schema/r4.0 AUTOSAR_00050.xsd">
+    <AR-PACKAGES>
+        <AR-PACKAGE>
+            <SHORT-NAME>OnlyA</SHORT-NAME>
+            <AR-PACKAGES>
+                <AR-PACKAGE>
+                    <SHORT-NAME>SubA</SHORT-NAME>
+                    <ELEMENTS>
+                        <DATA-CONSTR><SHORT-NAME>InA</SHORT-NAME></DATA-CONSTR>
+                    </ELEMENTS>
+                </AR-PACKAGE>
+            </AR-PACKAGES>
+        </AR-PACKAGE>
+        <AR-PACKAGE>
+            <SHORT-NAME>Shared</SHORT-NAME>
+            <ELEMENTS>
+                <DATA-CONSTR><SHORT-NAME>Kept</SHORT-NAME></DATA-CONSTR>
+            </ELEMENTS>
+        </AR-PACKAGE>
+    </AR-PACKAGES>
+</AUTOSAR>"#;
+        const FILEBUF_B: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<AUTOSAR xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://autosar.org/schema/r4.0" xsi:schemaLocation="http://autosar.org/schema/r4.0 AUTOSAR_00050.xsd">
+    <AR-PACKAGES>
+        <AR-PACKAGE>
+            <SHORT-NAME>Shared</SHORT-NAME>
+            <ELEMENTS>
+                <DATA-CONSTR><SHORT-NAME>Kept</SHORT-NAME></DATA-CONSTR>
+            </ELEMENTS>
+        </AR-PACKAGE>
+        <AR-PACKAGE>
+            <SHORT-NAME>OnlyB</SHORT-NAME>
+            <AR-PACKAGES>
+                <AR-PACKAGE>
+                    <SHORT-NAME>SubB</SHORT-NAME>
+                    <ELEMENTS>
+                        <CAN-CLUSTER><SHORT-NAME>ClusterB</SHORT-NAME></CAN-CLUSTER>
+                        <SYSTEM>
+                            <SHORT-NAME>SysB</SHORT-NAME>
+                            <FIBEX-ELEMENTS>
+                                <FIBEX-ELEMENT-REF-CONDITIONAL>
+                                    <FIBEX-ELEMENT-REF DEST="CAN-CLUSTER">/OnlyB/SubB/ClusterB</FIBEX-ELEMENT-REF>
+                                </FIBEX-ELEMENT-REF-CONDITIONAL>
+                            </FIBEX-ELEMENTS>
+                        </SYSTEM>
+                    </ELEMENTS>
+                </AR-PACKAGE>
+            </AR-PACKAGES>
+        </AR-PACKAGE>
+    </AR-PACKAGES>
+</AUTOSAR>"#;
+        let model = AutosarModel::new();
+        model.load_buffer(FILEBUF_A.as_bytes(), "a", true).unwrap();
+        let (file_b, _) = model.load_buffer(FILEBUF_B.as_bytes(), "b", true).unwrap();
+        assert_eq!(model.get_references_to("/OnlyB/SubB/ClusterB").len(), 1);
+
+        model.remove_file(&file_b);
+
+        // the a-only subtree is pruned as a whole and stays intact
+        assert!(model.get_element_by_path("/OnlyA/SubA/InA").is_some());
+        assert!(model.get_element_by_path("/Shared/Kept").is_some());
+        // the b-only subtree lost its last file and is deleted with everything below it
+        assert!(model.get_element_by_path("/OnlyB").is_none());
+        assert!(model.get_element_by_path("/OnlyB/SubB").is_none());
+        assert!(model.get_element_by_path("/OnlyB/SubB/ClusterB").is_none());
+        assert!(model.get_element_by_path("/OnlyB/SubB/SysB").is_none());
+        // deleting a doomed subtree must also drop the reference origins and identifiables it held
+        assert!(model.get_references_to("/OnlyB/SubB/ClusterB").is_empty());
+        assert_eq!(model.verify_reference_caches(), Ok(()));
+    }
+
     #[test]
     fn remove_file() {
         const FILEBUF: &str = r#"<?xml version="1.0" encoding="utf-8"?>

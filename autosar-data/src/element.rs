@@ -2608,25 +2608,15 @@ impl Element {
                 } else {
                     self.0.write().set_file_membership(restricted_fileset);
 
-                    // update all sub elements with non-default file_membership
-                    let mut to_delete = Vec::new();
-                    for (_, subelem) in self.elements_dfs() {
-                        // only need to care about those where file_membership is not empty. All other inherit from their parent
-                        if subelem.0.read().file_membership.is_some() {
-                            subelem.0.write().remove_file_membership(&weak_file);
-                            // removing the last file resets the membership to inherited, which means
-                            // that subelem is no longer in any file and has to be deleted
-                            if subelem.0.read().file_membership.is_none() {
-                                to_delete.push(subelem);
-                            }
-                        }
-                    }
-                    // delete elements that are no longer in any file
-                    for delete_elem in to_delete {
-                        if let Ok(Some(parent)) = delete_elem.parent() {
-                            let _ = parent.remove_sub_element(delete_elem);
-                        }
-                    }
+                    // neither `file` nor anything below it can survive in the pruned subtrees, so
+                    // the walk stays proportional to the removed file's own content instead of to
+                    // the whole model.
+                    self.prune_descendants_file_membership(
+                        |files| files.contains(&weak_file),
+                        |files| {
+                            files.remove(&weak_file);
+                        },
+                    );
 
                     Ok(())
                 }
@@ -2686,31 +2676,102 @@ impl Element {
         }
         self.0.write().set_file_membership(restricted);
 
-        // One walk for the whole batch: only elements with an EXPLICIT
-        // membership need attention (the rest inherit from their parent).
+        self.prune_descendants_file_membership(
+            |files| !files.is_disjoint(&targets),
+            |files| {
+                files.retain(|f| !targets.contains(f));
+            },
+        );
+        Ok(())
+    }
+
+    /// Restrict the file membership of all descendants of `self` after `self` itself was changed
+    ///
+    /// `has_any` reports whether an element's explicit membership still contains a removed file,
+    /// which is the test for whether that element - and therefore any of its descendants - is
+    /// affected at all. `remove_matching` drops the removed files from a membership set.
+    ///
+    /// The walk prunes every subtree that carries none of the removed files: a child's membership
+    /// is always a subset of its parent's (`set_file_membership`), so such an element cannot have
+    /// a descendant that carries one. Elements whose membership becomes empty are no longer part
+    /// of any file and are deleted together with their subtree at the end.
+    fn prune_descendants_file_membership(
+        &self,
+        has_any: impl Fn(&HashSet<WeakArxmlFile>) -> bool,
+        remove_matching: impl Fn(&mut HashSet<WeakArxmlFile>),
+    ) {
+        enum Action {
+            /// the element inherits its membership from a parent that keeps a removed file
+            Descend,
+            /// the explicit membership carries none of the removed files, and neither can a descendant
+            Prune,
+            /// the explicit membership has to be shrunk
+            Remove,
+        }
+
         let mut to_delete = Vec::new();
-        for (_, subelem) in self.elements_dfs() {
-            if subelem.0.read().file_membership.is_some() {
-                {
-                    let mut locked = subelem.0.write();
-                    if let Some(owned) = locked.file_membership.as_mut() {
-                        owned.retain(|f| !targets.contains(f));
-                        if owned.is_empty() {
+        let mut iter = self.elements_dfs_with_max_depth(0);
+        // `self` is yielded first at depth 0 and was already restricted by the caller.
+        let _ = iter.next();
+        let mut next_element = iter.next();
+        while let Some((_, subelem)) = next_element {
+            let action = match subelem.0.read().file_membership.as_deref() {
+                // an element without an explicit membership inherits one that keeps a removed file
+                None => Action::Descend,
+                Some(files) if !has_any(files) => Action::Prune,
+                Some(_) => Action::Remove,
+            };
+            match action {
+                Action::Descend => next_element = iter.next(),
+                Action::Prune => {
+                    #[cfg(test)]
+                    {
+                        // Verify the documented subset invariant that makes the prune exact: no
+                        // descendant may still carry a removed file. Only checked in tests, since
+                        // the probe is a full subtree scan per pruned element.
+                        let mut probe = subelem.elements_dfs();
+                        probe.next();
+                        debug_assert!(
+                            probe.all(|(_, d)| d
+                                .0
+                                .read()
+                                .file_membership
+                                .as_deref()
+                                .is_none_or(|files| !has_any(files))),
+                            "pruned subtree still carries a removed file"
+                        );
+                    }
+                    next_element = iter.next_sibling();
+                }
+                Action::Remove => {
+                    let mut became_empty = false;
+                    {
+                        let mut locked = subelem.0.write();
+                        if let Some(owned) = locked.file_membership.as_mut() {
+                            remove_matching(owned);
+                            became_empty = owned.is_empty();
+                        }
+                        if became_empty {
                             locked.file_membership = None;
                         }
                     }
-                }
-                if subelem.0.read().file_membership.is_none() {
-                    to_delete.push(subelem);
+                    if became_empty {
+                        // removing the element takes its whole subtree, its identifiables and its
+                        // reference origins with it, so there is nothing left to visit below it
+                        to_delete.push(subelem);
+                        next_element = iter.next_sibling();
+                    } else {
+                        next_element = iter.next();
+                    }
                 }
             }
         }
+        // delete elements that are no longer in any file
         for delete_elem in to_delete {
             if let Ok(Some(parent)) = delete_elem.parent() {
                 let _ = parent.remove_sub_element(delete_elem);
             }
         }
-        Ok(())
     }
 
     /// Return a path that includes non-identifiable elements by their xml names
@@ -3245,6 +3306,109 @@ mod test {
         elt.remove_from_files(&[f3]).unwrap();
         let (_, after) = elt.file_membership().unwrap();
         assert_eq!(after.len(), 2);
+    }
+
+    // The batch variant must prune exactly like the single-file one: subtrees disjoint from the
+    // removed files are skipped, and subtrees left without any file are deleted with everything
+    // below them.
+    #[test]
+    fn remove_from_files_prunes_disjoint_and_doomed_subtrees() {
+        const FILEBUF_1: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<AUTOSAR xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://autosar.org/schema/r4.0" xsi:schemaLocation="http://autosar.org/schema/r4.0 AUTOSAR_00050.xsd">
+    <AR-PACKAGES>
+        <AR-PACKAGE>
+            <SHORT-NAME>Shared</SHORT-NAME>
+            <ELEMENTS>
+                <DATA-CONSTR><SHORT-NAME>Both</SHORT-NAME></DATA-CONSTR>
+            </ELEMENTS>
+        </AR-PACKAGE>
+        <AR-PACKAGE>
+            <SHORT-NAME>OnlyF12</SHORT-NAME>
+            <AR-PACKAGES>
+                <AR-PACKAGE>
+                    <SHORT-NAME>Sub</SHORT-NAME>
+                    <ELEMENTS>
+                        <CAN-CLUSTER><SHORT-NAME>Drop</SHORT-NAME></CAN-CLUSTER>
+                    </ELEMENTS>
+                </AR-PACKAGE>
+            </AR-PACKAGES>
+        </AR-PACKAGE>
+    </AR-PACKAGES>
+</AUTOSAR>"#;
+        const FILEBUF_2: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<AUTOSAR xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://autosar.org/schema/r4.0" xsi:schemaLocation="http://autosar.org/schema/r4.0 AUTOSAR_00050.xsd">
+    <AR-PACKAGES>
+        <AR-PACKAGE>
+            <SHORT-NAME>Shared</SHORT-NAME>
+            <ELEMENTS>
+                <DATA-CONSTR><SHORT-NAME>Both</SHORT-NAME></DATA-CONSTR>
+            </ELEMENTS>
+        </AR-PACKAGE>
+        <AR-PACKAGE>
+            <SHORT-NAME>OnlyF12</SHORT-NAME>
+            <AR-PACKAGES>
+                <AR-PACKAGE>
+                    <SHORT-NAME>Sub</SHORT-NAME>
+                    <ELEMENTS>
+                        <CAN-CLUSTER><SHORT-NAME>Drop</SHORT-NAME></CAN-CLUSTER>
+                        <SYSTEM>
+                            <SHORT-NAME>RefHolder</SHORT-NAME>
+                            <FIBEX-ELEMENTS>
+                                <FIBEX-ELEMENT-REF-CONDITIONAL>
+                                    <FIBEX-ELEMENT-REF DEST="CAN-CLUSTER">/OnlyF12/Sub/Drop</FIBEX-ELEMENT-REF>
+                                </FIBEX-ELEMENT-REF-CONDITIONAL>
+                            </FIBEX-ELEMENTS>
+                        </SYSTEM>
+                    </ELEMENTS>
+                </AR-PACKAGE>
+            </AR-PACKAGES>
+        </AR-PACKAGE>
+    </AR-PACKAGES>
+</AUTOSAR>"#;
+        const FILEBUF_3: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<AUTOSAR xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://autosar.org/schema/r4.0" xsi:schemaLocation="http://autosar.org/schema/r4.0 AUTOSAR_00050.xsd">
+    <AR-PACKAGES>
+        <AR-PACKAGE>
+            <SHORT-NAME>Shared</SHORT-NAME>
+            <ELEMENTS>
+                <DATA-CONSTR><SHORT-NAME>Both</SHORT-NAME></DATA-CONSTR>
+            </ELEMENTS>
+        </AR-PACKAGE>
+        <AR-PACKAGE>
+            <SHORT-NAME>OnlyF3</SHORT-NAME>
+            <AR-PACKAGES>
+                <AR-PACKAGE>
+                    <SHORT-NAME>Sub</SHORT-NAME>
+                    <ELEMENTS>
+                        <CAN-CLUSTER><SHORT-NAME>Keep</SHORT-NAME></CAN-CLUSTER>
+                    </ELEMENTS>
+                </AR-PACKAGE>
+            </AR-PACKAGES>
+        </AR-PACKAGE>
+    </AR-PACKAGES>
+</AUTOSAR>"#;
+        let model = AutosarModel::new();
+        let (f1, _) = model.load_buffer(FILEBUF_1.as_bytes(), "f1", true).unwrap();
+        let (f2, _) = model.load_buffer(FILEBUF_2.as_bytes(), "f2", true).unwrap();
+        let (f3, _) = model.load_buffer(FILEBUF_3.as_bytes(), "f3", true).unwrap();
+        assert_eq!(model.get_references_to("/OnlyF12/Sub/Drop").len(), 1);
+
+        model.root_element().remove_from_files(&[f1, f2]).unwrap();
+
+        // the f3-only subtree is disjoint from the removed files, so it is pruned, not touched
+        let keep = model.get_element_by_path("/OnlyF3/Sub/Keep");
+        assert!(keep.is_some());
+        // the shared element keeps exactly the one file that is left
+        let both = model.get_element_by_path("/Shared/Both").unwrap();
+        let (_, remaining) = both.file_membership().unwrap();
+        assert_eq!(remaining, HashSet::from([f3.downgrade()]));
+        // everything that only f1 and f2 contributed is gone, subtree and reference origins included
+        assert!(model.get_element_by_path("/OnlyF12").is_none());
+        assert!(model.get_element_by_path("/OnlyF12/Sub").is_none());
+        assert!(model.get_element_by_path("/OnlyF12/Sub/Drop").is_none());
+        assert!(model.get_element_by_path("/OnlyF12/Sub/RefHolder").is_none());
+        assert!(model.get_references_to("/OnlyF12/Sub/Drop").is_empty());
+        assert_eq!(model.verify_reference_caches(), Ok(()));
     }
 
     const BASIC_AUTOSAR_FILE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
